@@ -10,8 +10,6 @@ variable "TAG" {
   default = "dev"
 }
 
-# Repo URL for the OCI source label. Kept separate from IMAGE_NAME because the
-# image is named "gatus" while the repo hosting this Dockerfile may not be.
 variable "SOURCE_URL" {
   default = "https://github.com/TwiN/gatus"
 }
@@ -20,6 +18,13 @@ variable "SOURCE_URL" {
 # README.md about Docker caching the `git clone` layer.
 variable "GATUS_REF" {
   default = "master"
+}
+
+# Upstream release tag (e.g. v5.38.0), set by CI for real releases only. When
+# set, the image also gets an `upstream-<tag>` tag, which CI uses to tell whether
+# that upstream version was already shipped.
+variable "UPSTREAM_TAG" {
+  default = ""
 }
 
 group "default" {
@@ -36,15 +41,16 @@ target "_common" {
 
   labels = {
     "org.opencontainers.image.title"       = "gatus"
-    "org.opencontainers.image.description" = "Minimal scratch-based Gatus image"
+    "org.opencontainers.image.description" = "Minimal scratch-based Gatus ${GATUS_REF} image"
     "org.opencontainers.image.source"      = SOURCE_URL
     "org.opencontainers.image.version"     = TAG
     "org.opencontainers.image.licenses"    = "Apache-2.0"
   }
 }
 
-# Multi-arch release target. On an amd64 runner the arm64 leg builds under
-# QEMU, which is slow -- the Go compile and the UPX pack both run emulated.
+# Multi-arch release target. The Dockerfile's builder stage runs on the native
+# runner and cross-compiles, and the final scratch stage is only COPY, so no leg
+# runs under QEMU emulation.
 target "multiarch" {
   inherits  = ["_common"]
   platforms = [
@@ -58,10 +64,13 @@ target "multiarch" {
     "linux/riscv64",
   ]
 
-  tags = [
-    "${REGISTRY}/${IMAGE_NAME}:${TAG}",
-    "${REGISTRY}/${IMAGE_NAME}:latest",
-  ]
+  tags = concat(
+    [
+      "${REGISTRY}/${IMAGE_NAME}:${TAG}",
+      "${REGISTRY}/${IMAGE_NAME}:latest",
+    ],
+    UPSTREAM_TAG != "" ? ["${REGISTRY}/${IMAGE_NAME}:upstream-${UPSTREAM_TAG}"] : [],
+  )
 }
 
 # Single-arch target for fast iteration: `docker buildx bake amd64`

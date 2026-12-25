@@ -1,19 +1,147 @@
 name: Build and Push Docker Image
 
-permissions:
-  contents: read
-  packages: write
+# Three ways this runs:
+#   schedule          - daily; builds only when upstream Gatus has a release we
+#                       have not shipped yet, and bumps this image's version
+#   release (created) - you cut a release by hand; builds it under that tag
+#   workflow_dispatch - run it manually (pick a ref, bump level, or force a rebuild)
 
 on:
+  schedule:
+    - cron: "23 4 * * *"
   release:
     types: [created]
+  workflow_dispatch:
+    inputs:
+      gatus_ref:
+        description: "Upstream Gatus tag or branch to build (empty = latest upstream release)"
+        required: false
+        default: ""
+      bump:
+        description: "Which part of this image's version to bump"
+        type: choice
+        options: [minor, patch, major]
+        default: minor
+      force:
+        description: "Build even if this upstream version was already shipped"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# One run at a time, so two runs can never pick the same next version.
+concurrency:
+  group: docker-build-push
+  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
 
 jobs:
-  build-and-push:
+  prepare:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      tag: ${{ steps.plan.outputs.tag }}
+      gatus_ref: ${{ steps.plan.outputs.gatus_ref }}
+      upstream_tag: ${{ steps.plan.outputs.upstream_tag }}
+    steps:
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Decide what to build
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          REF_INPUT: ${{ inputs.gatus_ref }}
+          BUMP: ${{ inputs.bump }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          image="${REGISTRY}/${GITHUB_REPOSITORY_OWNER,,}/gatus"
+
+          # Upstream ref: an explicit input, otherwise the latest upstream release.
+          if [ -n "${REF_INPUT:-}" ]; then
+            gatus_ref="$REF_INPUT"
+          else
+            gatus_ref="$(gh api repos/TwiN/gatus/releases/latest --jq .tag_name)"
+          fi
+          [[ "$gatus_ref" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::bad upstream ref: $gatus_ref"; exit 1; }
+
+          # Only real release tags get a pinned upstream-vX.Y.Z image tag;
+          # a branch like master keeps moving, so it must not.
+          upstream_tag=""
+          if [[ "$gatus_ref" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            upstream_tag="$gatus_ref"
+          fi
+
+          build=true
+          tag=""
+          if [ "$EVENT" = release ]; then
+            # Hand-made release: the version is whatever you tagged.
+            tag="$RELEASE_TAG"
+          else
+            if [ -n "$upstream_tag" ] && [ "${FORCE:-false}" != true ]; then
+              if out="$(docker buildx imagetools inspect "$image:upstream-$upstream_tag" 2>&1)"; then
+                build=false
+                echo "Already shipped upstream $upstream_tag; nothing to do."
+              elif ! grep -qiE 'not found|MANIFEST_UNKNOWN|NAME_UNKNOWN|404' <<<"$out"; then
+                echo "::error::could not check $image:upstream-$upstream_tag: $out"
+                exit 1
+              fi
+            fi
+
+            if [ "$build" = true ]; then
+              current="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name 2>/dev/null || true)"
+              if [ -z "$current" ]; then
+                tag=v1.0.0
+              else
+                [[ "$current" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || { echo "::error::latest release '$current' is not vX.Y.Z"; exit 1; }
+                major="${BASH_REMATCH[1]}"; minor="${BASH_REMATCH[2]}"; patch="${BASH_REMATCH[3]}"
+                case "${BUMP:-minor}" in
+                  major) major=$((major + 1)); minor=0; patch=0 ;;
+                  patch) patch=$((patch + 1)) ;;
+                  *)     minor=$((minor + 1)); patch=0 ;;
+                esac
+                tag="v${major}.${minor}.${patch}"
+              fi
+            fi
+          fi
+
+          {
+            echo "build=$build"
+            echo "tag=$tag"
+            echo "gatus_ref=$gatus_ref"
+            echo "upstream_tag=$upstream_tag"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$build" = true ]; then
+            echo "Plan: build ${tag:-?} from upstream ${gatus_ref}" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Up to date: upstream ${upstream_tag} is already published." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+  build-and-push:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      GATUS_REF: ${{ needs.prepare.outputs.gatus_ref }}
+      UPSTREAM_TAG: ${{ needs.prepare.outputs.upstream_tag }}
 
     steps:
       - name: Checkout repository
@@ -35,18 +163,54 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set image name
-        run: echo "IMAGE_NAME=$(echo $GITHUB_REPOSITORY_OWNER/gatus | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
+        run: echo "IMAGE_NAME=$(echo "$GITHUB_REPOSITORY_OWNER/gatus" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
       - name: Set source URL
-        run: echo "SOURCE_URL=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" >> $GITHUB_ENV
+        run: echo "SOURCE_URL=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" >> "$GITHUB_ENV"
 
-      - name: Set release tag
-        run: echo "TAG=${GITHUB_REF##*/}" >> $GITHUB_ENV
+      # Nothing is published until this passes, so a bad upstream release
+      # cannot overwrite a working :latest.
+      - name: Smoke test (amd64)
+        run: |
+          docker buildx bake amd64 --load
+          docker run -d --name smoke -p 8080:8080 "${REGISTRY}/${IMAGE_NAME}:${TAG}-amd64"
+          ok=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://localhost:8080/health; then ok=1; break; fi
+            sleep 1
+          done
+          docker logs smoke
+          docker rm -f smoke
+          [ "$ok" = 1 ]
 
       - name: Build and push Docker image
-        # REGISTRY, IMAGE_NAME and TAG are read from the environment by the
-        # matching variable blocks in docker-bake.hcl.
+        # REGISTRY, IMAGE_NAME, TAG, GATUS_REF and UPSTREAM_TAG are read from
+        # the environment by the matching variable blocks in docker-bake.hcl.
         run: docker buildx bake --push
 
       - name: Logout from GitHub Container Registry
+        if: always()
         run: docker logout ${{ env.REGISTRY }}
+
+  # Releases created by hand already exist; scheduled and manual runs create theirs
+  # here, after the image is pushed, so a failed build never leaves an orphan release.
+  # A release made with GITHUB_TOKEN does not re-trigger this workflow.
+  release:
+    needs: [prepare, build-and-push]
+    if: needs.build-and-push.result == 'success' && github.event_name != 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          GATUS_REF: ${{ needs.prepare.outputs.gatus_ref }}
+        run: |
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --latest \
+            --title "$TAG (Gatus $GATUS_REF)" \
+            --notes "Built from upstream Gatus \`$GATUS_REF\`. Pull with \`docker pull ${REGISTRY}/${GITHUB_REPOSITORY_OWNER,,}/gatus:$TAG\`."
